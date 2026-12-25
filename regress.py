@@ -278,8 +278,8 @@ def main():
     check("告警失败不占用冷却窗口",
           not st.get("last_alert_ts"),
           "last_alert_ts=%s" % st.get("last_alert_ts"))
-    check("告警失败不计入告警次数",
-          (st.get("alerts_hour") or 0) == 0,
+    check("告警失败仍计入触发次数（口径=真实触发）",
+          (st.get("alerts_hour") or 0) == 1,
           "alerts_hour=%s" % st.get("alerts_hour"))
 
     # ========== 4b. 数值解析边界 ==========

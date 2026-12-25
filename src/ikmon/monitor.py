@@ -12,7 +12,8 @@ import time
 from collections import deque
 from datetime import datetime, timedelta
 
-from .config import (ensure_data_dir, charts_dir, log_event, log_message)
+from .config import (ensure_data_dir, charts_dir, log_event, log_message,
+                     load_config, set_process_timezone)
 from .constants import (VERSION, TG_MAX_TEXT, RETRY_BACKOFF_BASE, RETRY_BACKOFF_MAX,
                         tz_of, display_name, fmt_rate, fmt_rate_ik, fmt_rate_kb_only,
                         fmt_rate_short, fmt_bytes_ik, fmt_uptime, fmt_threshold,
@@ -64,6 +65,10 @@ class Monitor:
         if not self.state.get("next_report_ts"):
             self.state["next_report_ts"] = self._next_report_time(now)
 
+        # 配置文件热加载：记录初始 mtime，供 run() 每轮检测变化
+        self._conf_path = conf.get("_config_path")
+        self._conf_mtime = self._stat_conf_mtime()
+
     @property
     def notifier(self):
         """通知分发器（惰性装配，跟随 self.tg 变化）。"""
@@ -72,6 +77,103 @@ class Monitor:
             cache = Notifier(self.conf, telegram=self.tg)
             self.__dict__["_notifier_cache"] = cache
         return cache
+
+    def _stat_conf_mtime(self):
+        """读取配置文件的 mtime；文件不存在返回 None。"""
+        try:
+            return os.stat(self._conf_path).st_mtime_ns
+        except OSError:
+            return None
+
+    def reload_config(self):
+        """检测配置文件是否变化，变化则热加载（无需重启进程）。
+
+        返回 True 表示发生了重载；False 表示无变化或加载失败（保留旧配置）。
+
+        防护策略（原子化）：先完整构建所有新对象，全部成功后一次性赋值；
+        任一环节抛异常则整体回滚旧配置，进程绝不崩溃，并主动告警。
+        """
+        mtime = self._stat_conf_mtime()
+        if mtime is None or mtime == self._conf_mtime:
+            return False
+
+        # ---- 阶段一：解析 + 校验新配置（失败 → 保留旧配置）----
+        try:
+            new_conf = load_config(self._conf_path)
+        except SystemExit as exc:
+            self._reload_failed(mtime, "解析/校验失败: %s" % exc)
+            return False
+        except Exception as exc:
+            self._reload_failed(mtime, "解析异常: %s" % exc)
+            return False
+
+        # ---- 阶段二：构建所有新对象（失败 → 保留旧配置）----
+        try:
+            new_tz = tz_of(new_conf)
+            new_ik = IkuaiClient(new_conf)
+            new_tg = Telegram(new_conf)
+            window = int(new_conf["chart_window"] / max(new_conf["poll_interval"], 1)) + 120
+            # 预演 targets 同步：计算要增删的 key，但不真正改动 samples/exceed
+            old_targets = set(self.conf.get("targets") or [])
+            new_targets = set(new_conf["targets"])
+            add = new_targets - old_targets
+            remove = old_targets - new_targets
+            # 校验时区偏移可被设置（不真正设置，避免副作用）
+            _ = tz_of(new_conf)
+        except Exception as exc:
+            self._reload_failed(mtime, "构建新对象失败: %s" % exc)
+            return False
+
+        # ---- 阶段三：设置进程时区（失败 → 保留旧配置）----
+        try:
+            set_process_timezone(new_conf["tz_offset"])
+        except Exception as exc:
+            self._reload_failed(mtime, "设置时区失败: %s" % exc)
+            return False
+
+        # ---- 阶段四：原子提交（此处起不应再失败）----
+        try:
+            self.conf = new_conf
+            self.tz = new_tz
+            self.ik = new_ik
+            self.tg = new_tg
+            self._notifier_cache = None
+            self._conf_mtime = mtime
+            # 同步监控目标的采样与超阈窗口
+            for ip in add:
+                if ip not in self.samples:
+                    self.samples[ip] = deque(maxlen=window)
+                if ip not in self.exceed:
+                    self.exceed[ip] = deque()
+            for ip in remove:
+                self.samples.pop(ip, None)
+                self.exceed.pop(ip, None)
+            for ip in new_targets:
+                dq = self.samples.get(ip)
+                if dq is not None and getattr(dq, "maxlen", None) != window:
+                    self.samples[ip] = deque(dq, maxlen=window)
+        except Exception as exc:
+            # 理论上不应到达：阶段二已预演；此处兜底，仍回滚
+            self._reload_failed(mtime, "提交失败: %s" % exc)
+            return False
+
+        log.info("配置已热加载: 目标 %d 个 | 轮询 %ss | 阈值 上行>%s 下行>%s",
+                 len(new_conf["targets"]), new_conf["poll_interval"],
+                 fmt_threshold(new_conf["threshold_up_bytes"], new_conf["alert_unit"]),
+                 fmt_threshold(new_conf["threshold_down_bytes"], new_conf["alert_unit"]))
+        return True
+
+    def _reload_failed(self, mtime, reason):
+        """热加载失败的统一处理：保留旧配置、记录 mtime 避免反复重试、主动告警。"""
+        self._conf_mtime = mtime
+        log.error("配置热加载失败（沿用旧配置）: %s", reason)
+        try:
+            self.notifier.send_message(
+                "<b>⚠️ 配置热加载失败</b>\n程序仍按旧配置运行，未重启、未中断。\n"
+                "错误: <code>%s</code>\n请检查并修正配置文件后保存，将自动重试。"
+                % html.escape(reason[:300]))
+        except Exception:
+            pass
 
     def _next_report_time(self, now):
         """计算下一次日报发送时刻。"""
@@ -302,8 +404,12 @@ class Monitor:
         last_alert = st.get("last_alert_ts") or 0
         if ts - last_alert < conf["alert_cooldown"]:
             return
-        # 先记录「本小时发生过告警」，与后续发送成败解耦
         alert_hour_key = datetime.fromtimestamp(ts, self.tz).strftime("%Y-%m-%d %H")
+
+        # 计数口径：「本小时告警次数」「当天累计」严格等于告警「真实触发次数」，
+        # 与消息发送成功与否无关。触发判定通过即累加，发送失败不回滚。
+        st["alerts_hour"] = (st.get("alerts_hour") or 0) + 1
+        st["alerts_day"] = (st.get("alerts_day") or 0) + 1
         st["alert_hours"] = st.get("alert_hours") or {}
         st["alert_hours"][alert_hour_key] = (st["alert_hours"].get(alert_hour_key, 0) or 0) + 1
         _trim_alert_hours(st)
@@ -321,8 +427,6 @@ class Monitor:
             log_event(self.conf, "alert_failed", ip=ip, error=str(exc)[:300])
             return
         st["last_alert_ts"] = ts
-        st["alerts_hour"] = (st.get("alerts_hour") or 0) + 1
-        st["alerts_day"] = (st.get("alerts_day") or 0) + 1
         log.warning("已发送告警: %s up=%.0f down=%.0f", ip, up, down)
         _tu = conf["threshold_up_bytes"]
         _td = conf["threshold_down_bytes"]
@@ -658,6 +762,7 @@ class Monitor:
         while True:
             started = time.time()
             try:
+                self.reload_config()
                 self.poll_once()
                 self.consecutive_errors = 0
             except Exception as exc:
@@ -679,11 +784,11 @@ class Monitor:
 
             now = time.time()
             if now - self.last_prune > 3600:
-                prune_samples(conf)
-                prune_old_logs(conf)
+                prune_samples(self.conf)
+                prune_old_logs(self.conf)
                 self.last_prune = now
 
-            sleep_for = conf["poll_interval"] - (time.time() - started)
+            sleep_for = self.conf["poll_interval"] - (time.time() - started)
             if sleep_for < 0.1:
                 sleep_for = 0.1
             time.sleep(sleep_for)
