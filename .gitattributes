@@ -1,0 +1,8 @@
+# 强制 LF 换行：Alpine/Linux 上的 shell 脚本带 CRLF 会导致执行失败
+*.sh text eol=lf
+*.initd text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.example text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf

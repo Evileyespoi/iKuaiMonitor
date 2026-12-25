@@ -1,0 +1,346 @@
+# ==============================================================================
+# iKuaiMonitor 配置文件 —— 爱快终端流量监控 + Telegram 通知
+#
+# 本文件包含所有可调参数，每一项都有中文说明，修改后执行:
+#     rc-service iKuaiMonitor restart
+#
+# ------------------------------------------------------------------------------
+# 【目录拓扑】—— 数据 / 日志 / 脚本 三段分离
+# ------------------------------------------------------------------------------
+# <base_dir>/                   部署根目录（默认 /etc/iKuaiMonitor）
+#   iKuaiMonitor.py             命令行入口（薄封装）
+#   chatid.py                   获取 Telegram chat_id 工具
+#   src/ikmon/                  脚本（Python 包，只读，按职责拆成多模块）
+#     constants.py              常量与纯工具函数
+#     config.py                 配置解析 / 目录拓扑 / 日志 / 密码写入
+#     http.py                   HTTP 客户端
+#     ikuai.py                  爱快路由器客户端
+#     telegram.py               Telegram Bot 客户端
+#     notifier.py               多通道通知分发器（21 类推送通道）
+#     storage.py                状态 JSON + 采样 CSV 存取
+#     chart.py                  PNG 折线图渲染
+#     monitor.py                监控主体（采样/告警/图表/报告）
+#     cli.py                    命令行入口
+#   config.ini                  配置文件（含账号密码，权限 600）
+#
+# <data_dir>/                   运行时数据（默认 /etc/iKuaiMonitor/data）
+#   samples.csv                 速率采样（每 poll_interval 秒一行，画图与回溯用）
+#   state.json                  累计量 / 告警计数 / 下次调度时间
+#   charts/                     生成的折线图 PNG
+#     chart_192_168_2_220.png
+#
+# <logs_dir>/                   日志（独立于数据，默认 /etc/iKuaiMonitor/logs）
+#   runtime/                    程序运行日志（启动、错误、异常）
+#     iKuaiMonitor.log            今日
+#     iKuaiMonitor.log.2026-12-23 昨日
+#   events/                     结构化事件日志（每行一个 JSON，便于脚本分析）
+#     events.log
+#   messages/                   按消息类型分目录，每类一个独立的按天轮转日志
+#     alert/                    带宽告警消息
+#     chart/                    折线图消息
+#     report/                   每日报告消息
+#
+#   日志文件命名规则：当日只有 xxx.log 一个活动文件，
+#   跨天自动轮转为 xxx.log.YYYY-MM-DD，不会把多天混在一个文件里。
+#
+# ------------------------------------------------------------------------------
+# 【带宽告警阈值】
+# ------------------------------------------------------------------------------
+#   [alert] threshold_up / threshold_down 分别设置上行、下行速率阈值。
+#   任一方向设为 0 = 该方向完全不监控、不告警；两者都是 0 = 关闭告警。
+#   例：只关心下载速度 → threshold_up = 0, threshold_down = 1500
+#
+# 【安全提示】
+#   本文件含爱快账号密码与 Telegram token，权限必须为 600（仅 root 可读）。
+#   建议使用爱快的【只读账号】——本程序只调用 action=show 读接口，
+#   只读账号即可满足需求，即便配置文件泄露也无法改动路由器设置。
+#   改密码: python3 /etc/iKuaiMonitor/iKuaiMonitor.py --set-password
+# ==============================================================================
+
+
+# ==============================================================================
+# [ikuai] 爱快路由器连接参数
+# ==============================================================================
+[ikuai]
+# 爱快管理后台地址与账号（建议使用只读账号）
+host = 192.168.1.1
+port = 80
+# 路由器启用 HTTPS 时改为 true，并把 port 改成 443
+https = false
+username = myserver
+password = YOUR_PASSWORD
+
+# 单次 HTTP 请求超时（秒）。路由器无响应时等待多久放弃
+timeout = 8
+# 是否校验 HTTPS 证书。家用路由常用自签证书，设 false 可跳过校验
+verify_ssl = false
+# 兼容部分 3.x 固件的 salt 登录字段。3.7.x 建议保持 true；
+# 若登录总是失败，可改成 false 试试（程序会自动重试两种方式）
+legacy_pass_field = true
+
+
+# ==============================================================================
+# [telegram] Telegram 通知参数
+# ==============================================================================
+[telegram]
+# BotFather 给你的机器人 token
+token = YOUR_BOT_TOKEN
+# 接收消息的会话 ID。个人对话为正数，群组/频道为负数。
+# 获取方法: python3 /etc/iKuaiMonitor/chatid.py
+chat_id = YOUR_CHAT_ID
+# 网络出口代理。国内直连 Telegram 不通，必须填。
+# 代理须为 HTTP/mixed 端口（Python 标准库不支持 SOCKS5）。
+# 实测 192.168.1.252:1088 是 HTTP 代理（CONNECT 协议），填 http:// 即可
+proxy = http://192.168.1.252:1088
+# Telegram 请求超时（秒）
+timeout = 15
+
+
+# ==============================================================================
+# [display] 通知显示样式
+# ==============================================================================
+[display]
+# 是否在通知中显示 IP 地址
+#   false（默认）= 只显示自定义名称，不暴露 IP
+#   true          = 显示 "名称 (IP)"
+# 注意: 第三种「流量监控报告」按爱快端模板固定显示 IP 行，此项对其无效
+show_ip = false
+# 地区名称，显示在通知的日期前，如 "北京:2026年12月24日"。留空则只显示日期
+region = 北京
+# 是否在通知中显示完整日期时间
+#   true  = "北京:2026年12月24日 14点21分31秒"
+#   false = 只显示 "14点21分31秒"
+# 注意: 第一种「带宽告警」模板的时间行不带地区名，此项对其无效
+show_date = true
+
+
+# ==============================================================================
+# [monitor] 采集参数
+# ==============================================================================
+[monitor]
+# 实时速率采集间隔（秒）。默认 5 秒，即每小时 720 个采样点。
+# 折线图的采样密度由此决定，不要小于 1 秒，否则会高频请求路由器
+poll_interval = 5
+# 被监控的设备 IP，多个用逗号分隔。语法：IP=自定义名称
+# 名称会显示在告警/折线图/报告里
+# 例: 192.168.1.220=myserver,192.168.1.240=nas
+targets = 192.168.1.220=myserver
+# 额外的 IP -> 名称映射（可选，用于集中管理别名）
+names =
+# 时区偏移（小时），国内填 8。影响「整点发送」和「当天/本小时」统计口径
+tz_offset = 8
+
+
+# ==============================================================================
+# [alert] 第一种：带宽告警
+#   触发条件: 实时速率超过阈值，且在 window 秒内达到 count 次
+#
+#   上行/下行阈值分别设置，互不影响：
+#     threshold_up   = 0  → 完全不监控上行速率，不因上行超速告警
+#     threshold_down = 0  → 完全不监控下行速率，不因下行超速告警
+#     两者都是 0     → 带宽告警整体关闭（程序仍会正常采集与出图）
+#
+#   例：只关心下载速度，就设 threshold_up = 0, threshold_down = 1500
+#
+#   mode 说明:
+#     either = 任一方向超过自身阈值即触发（默认）
+#     sum    = 上下行之和超过两个阈值之和
+# ==============================================================================
+[alert]
+# 是否启用带宽告警
+enabled = true
+# 上行速率阈值。0 = 不监控上行
+threshold_up = 1500
+# 下行速率阈值。0 = 不监控下行
+threshold_down = 1500
+# 阈值单位（上行下行共用）
+#   KB  = KB/s (1024 字节) —— 与爱快面板显示口径一致
+#   MB  = MB/s
+#   B   = 字节/s
+#   KBIT= kb/s (1000 比特，注意大小写区别)
+# 注意: KB 与 KBIT 差 8.19 倍。中文口语的"1500kb/s"常指 kilobit，
+#       但爱快面板用 KB/s，故默认 KB（面板口径）
+threshold_unit = KB
+# 判定方式
+#   either = 任一方向超过阈值即触发（默认）
+#   sum    = 上下行之和超过阈值才触发
+mode = either
+# 统计窗口（秒）：窗口内超阈达到 count 次即告警。
+# 配合 poll_interval=5 与 count=3，相当于持续超速约 15 秒才告警，
+# 可有效过滤瞬时毛刺
+window = 60
+# 窗口内需要超阈的次数
+count = 3
+# 告警冷却（秒），冷却期内不重复告警，避免刷屏
+cooldown = 600
+# 告警消息里速率是否同时显示 Mbps（爱快端为双单位）
+#   true  = "26.8 KB/s (0.22 Mbps)"
+#   false = 只显示 "26.8 KB/s"
+show_mbps = true
+
+# ==============================================================================
+# [chart] 第二种：流量折线图
+#   每 interval 秒画一次「当前一小时」的速率折线图
+#   仅当该时间段内发生过带宽告警时才发送，未告警则不发送
+# ==============================================================================
+[chart]
+# 是否启用折线图
+enabled = true
+# 发送间隔（秒）。3600 = 每小时一张（整点发送）
+interval = 3600
+# 折线图统计窗口（秒）。3600 = 覆盖最近一小时。
+# 需与 interval 一致，才能画出「上一整点 ~ 当前整点」
+window = 3600
+# 是否对齐到整点发送。true = 在 09:00 / 10:00 这类整点发送
+align = true
+# 仅当图表覆盖时段内发生过带宽告警才发送
+#   例如 9:00~10:00 之间发出过告警，则在 10:00 整点发送折线图
+#   true  = 覆盖时段未告警则不发送（本项目要求的行为）
+#   false = 无论是否告警都发送
+only_on_alert = true
+# 图像尺寸（像素）。放大图片时，图内文字会按比例同步放大，不会变小。
+# Telegram 限制：宽+高 ≤ 10000、文件 ≤ 10MB；本程序单边上限 4096。
+# 常用尺寸（16:9）：
+#   900x520   原始默认
+#   1280x720  标准高清
+#   1600x900  推荐（1 小时 720 个采样点的曲线细节更清晰）
+#   1920x1080 全高清
+width = 1600
+height = 900
+
+
+# ==============================================================================
+# [report] 第三种：流量监控报告（每日定时）
+#   每天在 times 指定的时刻各发一次
+# ==============================================================================
+[report]
+# 是否启用每日报告
+enabled = true
+# 每日发送时刻，多个用逗号分隔（24 小时制，HH:MM）。可任意配置多个时刻。
+# 例: 08:00,20:00 表示每天上午八点和晚上八点各发一次
+times = 08:00,20:00
+
+
+# ==============================================================================
+# [notify] 备选通知通道（全部默认关闭）
+# ------------------------------------------------------------------------------
+# 除 Telegram 外，还内置了一批常见推送通道，作为备选/冗余。
+# 每个通道的 key/token 留空 = 该通道未启用、不发送。
+# 只在对应项填入有效值，程序才会启用该通道；填了值就启用。
+#
+# 说明：
+#   · 每条通知会同时走「Telegram + 所有已填 key 的通道」，互不影响。
+#   · 任一通道失败只记日志，不阻断主 Telegram 通道。
+#   · 折线图 PNG 仅 Telegram 可直传图片；其它通道收到的是文字图注
+#     （区间/峰值等），图片本体仍走 Telegram。
+#   · 下面各项的 key 请到对应平台官网/公众号申请。
+# ==============================================================================
+[notify]
+# 1. Server酱 (https://sct.ftqq.com) —— 填 SendKey 值
+push_key =
+# 2. Bark (iOS) —— 填设备码，如 https://api.day.app/123 里的 123
+bark_push =
+#    自建 Bark 服务器地址（选填，默认官方 api.day.app）
+bark_server =
+#    推送图标 / 提示音 / 分组（选填）
+bark_icon =
+bark_sound =
+bark_group =
+# 3. 钉钉机器人 —— 填 access_token 等号后面的内容
+dd_bot_token =
+dd_bot_secret =
+# 4. 企业微信机器人 —— 填 webhook key 后面的内容
+qywx_key =
+#    企业微信应用（corpid,corpsecret,touser,agentid 逗号分隔）
+qywx_am =
+# 5. iGot 聚合 (https://wahao.github.io/Bark-MP-helper)
+igot_push_key =
+# 6. PushPlus (http://www.pushplus.plus) —— 微信推送
+push_plus_token =
+push_plus_topic =
+push_plus_template = html
+push_plus_channel = wechat
+# 7. 微加机器人 (http://www.weplusbot.com)
+we_plus_bot_token =
+we_plus_bot_receiver =
+we_plus_bot_version = pro
+# 8. go-cqhttp —— 个人/群消息推送
+gobot_url =
+gobot_token =
+gobot_qq =
+# 9. Gotify —— 自托管消息服务
+gotify_url =
+gotify_token =
+gotify_priority = 0
+# 10. PushDeer
+deer_key =
+# 11. Synology Chat（群晖 Chat）
+chat_url =
+chat_token =
+# 12. 智能微秘书 aibotk（企业微信机器人）
+aibotk_key =
+aibotk_type =
+aibotk_name =
+# 13. CHRONOCAT（QQ）
+chronocat_url =
+chronocat_token =
+chronocat_qq =
+# 14. SMTP 邮件（自己发给自己）
+smtp_server =
+smtp_ssl = false
+smtp_email =
+smtp_password =
+smtp_name =
+# 15. PushMe (https://push.i-i.me)
+pushme_key =
+pushme_url =
+# 16. 飞书机器人
+fskey =
+# 17. Qmsg酱 (https://qmsg.zendee.cn) —— send 私聊 / group 群聊
+qmsg_key =
+qmsg_type = send
+# 18. Ntfy (https://ntfy.sh)
+ntfy_url = https://ntfy.sh
+ntfy_topic =
+ntfy_priority = 3
+ntfy_token =
+# 19. wxPusher (https://wxpusher.zjiecode.com) —— topicIds 与 uids 至少填一个
+wxpusher_app_token =
+wxpusher_topic_ids =
+wxpusher_uids =
+# 20. 自定义 Webhook —— 任意 HTTP 回调，body 里可用 {{text}} 占位
+webhook_url =
+webhook_body =
+webhook_headers =
+webhook_method = POST
+webhook_content_type = application/json
+
+
+# ==============================================================================
+# [storage] 数据存储
+# ==============================================================================
+[storage]
+# 数据目录（采样 CSV / 状态 JSON / 图表 PNG）
+dir = /etc/iKuaiMonitor/data
+# 日志根目录（独立于数据目录，实现「数据/日志分离」）。
+# 留空则回退到 <dir>/logs（兼容旧部署）；建议设为 /etc/iKuaiMonitor/logs
+logs_dir = /etc/iKuaiMonitor/logs
+# 采样文件保留时长（小时），到期自动裁剪。168 小时 = 7 天
+retention_hours = 168
+
+
+# ==============================================================================
+# [logging] 日志
+# ==============================================================================
+[logging]
+# 日志保留天数（按天轮转，午夜切分）。7 = 保留最近 7 天
+retention_days = 7
+# 日志总大小上限（MB）。超过后自动删除最旧的归档文件。
+# 与 retention_days 同时生效：先按天数删，再按总大小删
+max_total_mb = 100
+# 日志级别: DEBUG / INFO / WARNING / ERROR
+level = INFO
+# 是否输出到控制台（OpenRC 会同时写 iKuaiMonitor.out）
+console = true
+# 是否记录结构化监控事件日志 events.log（告警/图表/报告/离线事件）
+event_log = true

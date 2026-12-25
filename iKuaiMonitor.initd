@@ -1,0 +1,33 @@
+#!/sbin/openrc-run
+# OpenRC 服务脚本（Alpine Linux 原生，不依赖 systemd）
+# 安装： cp iKuaiMonitor.initd /etc/init.d/iKuaiMonitor && chmod +x /etc/init.d/iKuaiMonitor
+#        rc-update add iKuaiMonitor default && rc-service iKuaiMonitor start
+
+name="iKuaiMonitor"
+description="爱快终端流量监控 + Telegram 通知"
+
+: ${iKuaiMonitor_bin:=/usr/bin/python3}
+: ${iKuaiMonitor_home:=/etc/iKuaiMonitor}
+: ${iKuaiMonitor_config:=${iKuaiMonitor_home}/config.ini}
+: ${iKuaiMonitor_user:=root}
+
+command="${iKuaiMonitor_bin}"
+command_args="${iKuaiMonitor_home}/iKuaiMonitor.py --config ${iKuaiMonitor_config}"
+command_background="yes"
+pidfile="/run/iKuaiMonitor.pid"
+command_user="${iKuaiMonitor_user}"
+
+output_log="${iKuaiMonitor_home}/logs/runtime/iKuaiMonitor.out"
+error_log="${iKuaiMonitor_home}/logs/runtime/iKuaiMonitor.err"
+
+depend() {
+	need net
+	after firewall
+}
+
+start_pre() {
+	checkpath --directory --mode 0755 --owner "${iKuaiMonitor_user}:${iKuaiMonitor_user}" "${iKuaiMonitor_home}/data"
+	checkpath --directory --mode 0755 --owner "${iKuaiMonitor_user}:${iKuaiMonitor_user}" "${iKuaiMonitor_home}/logs"
+	# config.ini 含账号密码与 token，必须严格 600
+	checkpath --file --mode 0600 --owner "${iKuaiMonitor_user}:${iKuaiMonitor_user}" "${iKuaiMonitor_config}"
+}
