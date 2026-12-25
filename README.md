@@ -2,7 +2,8 @@
 
 [![GitHub](https://img.shields.io/badge/GitHub-Evileyespoi/iKuaiMonitor-blue?style=flat-square)](https://github.com/Evileyespoi/iKuaiMonitor)
 [![Python](https://img.shields.io/badge/Python-3.x-standard%20library%20only-green?style=flat-square)](https://www.python.org/)
-[![Platform](https://img.shields.io/badge/Platform-Alpine%20%2F%20OpenRC-orange?style=flat-square)](https://www.alpinelinux.org/)
+[![Platform](https://img.shields.io/badge/Platform-Alpine%20%2F%20Debian%20%2F%20Ubuntu%20%2F%20CentOS-orange?style=flat-square)](https://www.alpinelinux.org/)
+[![Init](https://img.shields.io/badge/Init-OpenRC%20%2F%20systemd-blue?style=flat-square)]()
 
 **爱快（iKuai）终端流量监控 + Telegram 通知。**
 
@@ -13,10 +14,9 @@
 
 - **零第三方依赖**：纯 Python 标准库，含手写 PNG 编码器（不装 matplotlib / Pillow）
 - **版本**：1.8.0（模块化重构，脚本 / 数据 / 日志 三段分离）
-- **部署形态**：Alpine Linux + OpenRC 常驻服务，配置文件 `/etc/iKuaiMonitor/config.ini`
+- **部署形态**：Alpine（OpenRC）/ Debian / Ubuntu / CentOS 等（systemd）均可常驻运行
+- **配置文件**：`/etc/iKuaiMonitor/config.ini`；支持**配置热加载**（改完即生效，无需重启）
 - **测试覆盖**：`selftest.py` 118 项断言 + `regress.py` 118 项回归断言，全绿
-
-> 要接手继续开发？另见 [COLLABORATION.md](COLLABORATION.md)。
 
 ---
 
@@ -36,7 +36,14 @@
 
 1. [核心特性](#1-核心特性)
 2. [数据口径](#2-数据口径)
-3. [快速部署（Alpine）](#3-快速部署alpine)
+3. [快速部署](#3-快速部署)
+   - [3.1 获取与安装文件](#31-获取与安装文件)
+   - [3.2 编辑配置](#32-编辑配置)
+   - [3.3 获取 Telegram chat_id](#33-获取-telegram-chat_id)
+   - [3.4 分步验证](#34-分步验证)
+   - [3.5 安装为常驻服务](#35-安装为常驻服务)
+     - [Alpine（OpenRC）](#alpineopenrc)
+     - [通用 Linux（systemd）](#通用-linuxsystemd)
 4. [配置参数速查](#4-配置参数速查)
 5. [三种通知模板](#5-三种通知模板)
 6. [多设备监控](#6-多设备监控)
@@ -85,25 +92,39 @@
 
 ---
 
-## 3. 快速部署（Alpine）
+## 3. 快速部署
 
-### 3.1 安装依赖与文件
+支持 **Alpine（OpenRC）** 与 **Debian / Ubuntu / CentOS 等通用 Linux（systemd）** 两套方案，
+核心逻辑完全一致，仅「开机自启」这一步的服务管理方式不同。
+
+### 3.1 获取与安装文件
+
+**方式 A：git clone（推荐，便于后续升级）**
 
 ```bash
-apk add --no-cache python3
+apk add --no-cache python3 git      # Alpine
+# apt-get install -y python3 git    # Debian/Ubuntu
+# yum install -y python3 git        # CentOS/RHEL
+
 mkdir -p /etc/iKuaiMonitor
-# 把本仓库全部内容（含 src/ 子目录）放到 /etc/iKuaiMonitor/：
-#   iKuaiMonitor.py、chatid.py、selftest.py、regress.py、install.sh、
-#   iKuaiMonitor.initd、config.ini.example、src/
-cd /etc/iKuaiMonitor
-cp config.ini.example config.ini
-chmod 600 config.ini
+git clone https://github.com/Evileyespoi/iKuaiMonitor.git /etc/iKuaiMonitor
 ```
+
+> 若仓库为私有，`git clone` 时需提供有权限的账号凭据。
+
+**方式 B：手动上传**
+
+把本仓库全部内容（含 `src/` 子目录）放到 `/etc/iKuaiMonitor/` 即可，需包含：
+`iKuaiMonitor.py`、`chatid.py`、`selftest.py`、`regress.py`、`install.sh`、
+`iKuaiMonitor.initd`、`iKuaiMonitor.service`、`config.ini.example`、`src/`。
 
 ### 3.2 编辑配置
 
 ```bash
-vi /etc/iKuaiMonitor/config.ini
+cd /etc/iKuaiMonitor
+cp config.ini.example config.ini
+chmod 600 config.ini
+vi config.ini
 ```
 
 最少需要填写：
@@ -169,19 +190,56 @@ python3 $PY --report-now --config $CFG
 > 代理须为 **HTTP / CONNECT** 类型；Python 标准库不支持 SOCKS5。
 > 无代理时程序会显式禁用环境 `http_proxy`，避免内网爱快请求被代理劫持；配置 `[telegram] proxy` 仅作用于 Telegram 出口。
 
-### 3.5 安装为 OpenRC 服务
+### 3.5 安装为常驻服务
+
+#### Alpine（OpenRC）
 
 ```bash
+cd /etc/iKuaiMonitor
 ./install.sh
 # 或手动：
-cp /etc/iKuaiMonitor/iKuaiMonitor.initd /etc/init.d/iKuaiMonitor
+cp iKuaiMonitor.initd /etc/init.d/iKuaiMonitor
 chmod +x /etc/init.d/iKuaiMonitor
 rc-update add iKuaiMonitor default
 rc-service iKuaiMonitor start
 rc-service iKuaiMonitor status
 ```
 
-修改配置后重启生效：`rc-service iKuaiMonitor restart`。
+服务管理：
+
+```bash
+rc-service iKuaiMonitor start|stop|restart|status
+rc-update add iKuaiMonitor default     # 开机自启（install.sh 已自动注册）
+```
+
+#### 通用 Linux（systemd）
+
+适用于 Debian / Ubuntu / CentOS / RHEL 等使用 systemd 的发行版：
+
+```bash
+cd /etc/iKuaiMonitor
+cp iKuaiMonitor.service /etc/systemd/system/iKuaiMonitor.service
+systemctl daemon-reload
+systemctl enable --now iKuaiMonitor     # 启动 + 开机自启
+systemctl status iKuaiMonitor
+```
+
+服务管理：
+
+```bash
+systemctl start|stop|restart|status iKuaiMonitor
+systemctl enable iKuaiMonitor           # 开机自启
+```
+
+> **二选一**：OpenRC（Alpine）与 systemd（其它发行版）不要同时启用，避免双实例重复采样。
+
+#### 关于「配置热加载」
+
+程序主循环每轮都会检测 `config.ini` 的修改时间（mtime），**改完保存即可生效，无需重启服务**。
+若配置写错（语法 / 数值非法），程序会**自动沿用旧配置继续运行、绝不崩溃**，并通过 Telegram
+主动发送一条「配置热加载失败」告警；修正保存后会自动恢复加载。
+
+因此日常改参数（阈值、目标、冷却等）直接 `vi config.ini` 保存即可，不必 `restart`。
 
 ---
 
@@ -402,7 +460,8 @@ show_ip = false
 ├── selftest.py             # 端到端自测（118 项断言）
 ├── regress.py              # 回归测试（118 项断言）
 ├── install.sh              # Alpine 一键部署
-├── iKuaiMonitor.initd      # OpenRC 服务脚本
+├── iKuaiMonitor.initd      # OpenRC 服务脚本（Alpine）
+├── iKuaiMonitor.service    # systemd 服务单元（Debian/Ubuntu/CentOS 等）
 ├── src/                    # 脚本包（只读，按职责拆分）
 │   ├── iKuaiMonitor.py     #   向后兼容别名（import iKuaiMonitor ≈ import ikmon）
 │   └── ikmon/
@@ -477,14 +536,23 @@ PY=/etc/iKuaiMonitor/iKuaiMonitor.py
 | `--set-password` | 交互式写入爱快密码并收紧配置权限为 600 |
 | `-v` / `--verbose` | 输出 DEBUG 日志 |
 
-OpenRC 服务管理：
+OpenRC 服务管理（Alpine）：
 
 ```bash
 rc-service iKuaiMonitor start|stop|restart|status
 rc-update add iKuaiMonitor default
 ```
 
+systemd 服务管理（Debian / Ubuntu / CentOS 等）：
+
+```bash
+systemctl start|stop|restart|status iKuaiMonitor
+systemctl enable iKuaiMonitor
+journalctl -u iKuaiMonitor -f    # 跟踪运行日志
+```
+
 > 不建议改用 cron 驱动：告警的「60 秒内 3 次」依赖 5 秒采样粒度，cron 精度不足会漏报。
+> 改配置参数后无需 restart——程序支持配置热加载，保存即生效。
 
 ---
 
@@ -516,8 +584,8 @@ tail -20 /etc/iKuaiMonitor/logs/events/events.log
 
 ```bash
 cd /etc/iKuaiMonitor
-python3 selftest.py    # 116/116：端到端链路（模拟爱快 + 模拟 Telegram）
-python3 regress.py     # 117/117：容错、阈值组合、日志拓扑、整点调度、真实发送路径
+python3 selftest.py    # 118/118：端到端链路（模拟爱快 + 模拟 Telegram）
+python3 regress.py     # 118/118：容错、阈值组合、日志拓扑、整点调度、真实发送路径
 ```
 
 两套测试均使用本地 mock HTTP 服务，**不依赖真实爱快或 Telegram 网络**。

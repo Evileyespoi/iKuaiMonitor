@@ -1,0 +1,35 @@
+# iKuaiMonitor systemd 服务单元（Debian / Ubuntu / CentOS / RHEL 等通用 Linux）
+# 安装：
+#   cp iKuaiMonitor.service /etc/systemd/system/
+#   systemctl daemon-reload
+#   systemctl enable --now iKuaiMonitor
+#
+# 说明：
+#   - 本单元与 Alpine 的 OpenRC 脚本 iKuaiMonitor.initd 二选一，不要同时启用。
+#   - 默认以 root 运行（需读取 600 权限的 config.ini），可改用专用用户，
+#     但需保证该用户对 config.ini、data/、logs/ 有读写权限。
+#   - ExecStart 需同时指定 --config 路径，否则会回退到 /etc/iKuaiMonitor/config.ini。
+
+[Unit]
+Description=iKuaiMonitor - iKuai terminal traffic monitor + Telegram notification
+Documentation=https://github.com/Evileyespoi/iKuaiMonitor
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/etc/iKuaiMonitor
+ExecStart=/usr/bin/python3 /etc/iKuaiMonitor/iKuaiMonitor.py --config /etc/iKuaiMonitor/config.ini
+Restart=always
+RestartSec=5
+# 防止进程异常后反复重启刷屏
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+# 日志：优先交给 journald，也可注释掉下面两行、改用文件
+#StandardOutput=append:/etc/iKuaiMonitor/logs/runtime/iKuaiMonitor.out
+#StandardError=append:/etc/iKuaiMonitor/logs/runtime/iKuaiMonitor.err
+
+[Install]
+WantedBy=multi-user.target
